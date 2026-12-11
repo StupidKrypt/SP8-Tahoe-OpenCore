@@ -1,0 +1,404 @@
+--- a/BrcmPatchRAM/BlueToolFixup.cpp
++++ b/BrcmPatchRAM/BlueToolFixup.cpp
+@@ -12,11 +12,19 @@
+ #include <Headers/kern_util.hpp>
+ #include <Headers/kern_version.hpp>
+ #include <Headers/kern_devinfo.hpp>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
++#include <kern/thread_call.h>
++#include <sys/ubc.h>
++#include <sys/vnode.h>
+ 
+ 
+ #define MODULE_SHORT "btlfx"
+ 
+ 
++class BlueToolFixup;
++static BlueToolFixup *serviceInstance = nullptr;
++
+ class EXPORT BlueToolFixup : public IOService {
+     OSDeclareDefaultStructors(BlueToolFixup)
+ public:
+@@ -37,6 +45,7 @@
+         return false;
+     }
+     setProperty("VersionInfo", kextVersion);
++    serviceInstance = this;
+     registerService();
+     
+     return true;
+@@ -254,24 +263,28 @@
+ 
+ #pragma mark - Kernel patching code
+ 
+-static inline void searchAndPatch(const void *haystack, size_t haystackSize, const char *path, const void *needle, size_t findSize, const void *patch, size_t replaceSize) {
+-    if (KernelPatcher::findAndReplace(const_cast<void *>(haystack), haystackSize, needle, findSize, patch, replaceSize))
+-        DBGLOG(MODULE_SHORT, "found string to patch at %s!", path);
++static inline bool searchAndPatch(const void *haystack, size_t haystackSize, const char *path, const void *needle, size_t findSize, const void *patch, size_t replaceSize) {
++    if (!KernelPatcher::findAndReplace(const_cast<void *>(haystack), haystackSize, needle, findSize, patch, replaceSize))
++        return false;
++    DBGLOG(MODULE_SHORT, "found string to patch at %s!", path);
++    return true;
+ }
+ 
+ template <size_t findSize, size_t replaceSize, typename T>
+-static inline void searchAndPatch(const void *haystack, size_t haystackSize, const char *path, const T (&needle)[findSize], const T (&patch)[replaceSize]) {
+-    searchAndPatch(haystack, haystackSize, path, needle, findSize * sizeof(T), patch, replaceSize * sizeof(T));
++static inline bool searchAndPatch(const void *haystack, size_t haystackSize, const char *path, const T (&needle)[findSize], const T (&patch)[replaceSize]) {
++    return searchAndPatch(haystack, haystackSize, path, needle, findSize * sizeof(T), patch, replaceSize * sizeof(T));
+ }
+ 
+-static inline void searchAndPatchWithMask(const void *haystack, size_t haystackSize, const char *path, const void *needle, size_t findSize, const void *findMask, size_t findMaskSize, const void *patch, size_t replaceSize, const void *patchMask, size_t replaceMaskSize) {
+-    if (KernelPatcher::findAndReplaceWithMask(const_cast<void *>(haystack), haystackSize, needle, findSize, findMask, findMaskSize, patch, replaceSize, patchMask, replaceMaskSize))
+-        DBGLOG(MODULE_SHORT, "found string to patch at %s!", path);
++static inline bool searchAndPatchWithMask(const void *haystack, size_t haystackSize, const char *path, const void *needle, size_t findSize, const void *findMask, size_t findMaskSize, const void *patch, size_t replaceSize, const void *patchMask, size_t replaceMaskSize) {
++    if (!KernelPatcher::findAndReplaceWithMask(const_cast<void *>(haystack), haystackSize, needle, findSize, findMask, findMaskSize, patch, replaceSize, patchMask, replaceMaskSize))
++        return false;
++    DBGLOG(MODULE_SHORT, "found string to patch at %s!", path);
++    return true;
+ }
+ 
+ template <size_t findSize, size_t findMaskSize, size_t replaceSize, size_t replaceMaskSize, typename T>
+-static inline void searchAndPatchWithMask(const void *haystack, size_t haystackSize, const char *path, const T (&needle)[findSize], const T (&findMask)[findMaskSize], const T (&patch)[replaceSize], const T (&patchMask)[replaceMaskSize]) {
+-    searchAndPatchWithMask(haystack, haystackSize, path, needle, findSize * sizeof(T), findMask, findMaskSize * sizeof(T), patch, replaceSize * sizeof(T), patchMask, replaceMaskSize * sizeof(T));
++static inline bool searchAndPatchWithMask(const void *haystack, size_t haystackSize, const char *path, const T (&needle)[findSize], const T (&findMask)[findMaskSize], const T (&patch)[replaceSize], const T (&patchMask)[replaceMaskSize]) {
++    return searchAndPatchWithMask(haystack, haystackSize, path, needle, findSize * sizeof(T), findMask, findMaskSize * sizeof(T), patch, replaceSize * sizeof(T), patchMask, replaceMaskSize * sizeof(T));
+ }
+ 
+ 
+@@ -293,30 +306,28 @@
+ 
+ #pragma mark - Patched functions
+ 
+-static void patched_cs_validate_page(vnode_t vp, memory_object_t pager, memory_object_offset_t page_offset, const void *data, int *validated_p, int *tainted_p, int *nx_p) {
+-    char path[PATH_MAX];
+-    int pathlen = PATH_MAX;
+-    FunctionCast(patched_cs_validate_page, orig_cs_validate)(vp, pager, page_offset, data, validated_p, tainted_p, nx_p);
+-    static constexpr size_t dirLength = sizeof("/usr/sbin/")-1;
+-    if (vn_getpath(vp, path, &pathlen) == 0 && UNLIKELY(strncmp(path, "/usr/sbin/", dirLength) == 0)) {
+-        if (strcmp(path + dirLength, "BlueTool") == 0) {
+-            searchAndPatch(data, PAGE_SIZE, path, kSkipUpdateFilePathOriginal, kSkipUpdateFilePathPatched);
++// Applies the BlueTool or bluetoothd patches to one page. Returns true if any of them matched.
++static bool applyPatches(bool blueTool, const void *data, const char *path) {
++    bool any = false;
++    {
++        if (blueTool) {
++            any |= searchAndPatch(data, PAGE_SIZE, path, kSkipUpdateFilePathOriginal, kSkipUpdateFilePathPatched);
+             if (shouldPatchBoardId)
+-                searchAndPatch(data, PAGE_SIZE, path, boardIdsWithUSBBluetooth[0], kBoardIdSize, BaseDeviceInfo::get().boardIdentifier, kBoardIdSize);
++                any |= searchAndPatch(data, PAGE_SIZE, path, boardIdsWithUSBBluetooth[0], kBoardIdSize, BaseDeviceInfo::get().boardIdentifier, kBoardIdSize);
+         }
+-        else if (strcmp(path + dirLength, "bluetoothd") == 0) {
+-            searchAndPatch(data, PAGE_SIZE, path, kVendorCheckOriginal, kVendorCheckPatched);
+-            searchAndPatch(data, PAGE_SIZE, path, kBadChipsetCheckOriginal, kBadChipsetCheckPatched);
++        else {
++            any |= searchAndPatch(data, PAGE_SIZE, path, kVendorCheckOriginal, kVendorCheckPatched);
++            any |= searchAndPatch(data, PAGE_SIZE, path, kBadChipsetCheckOriginal, kBadChipsetCheckPatched);
+             if (getKernelVersion() >= KernelVersion::Ventura && getKernelVersion() < KernelVersion::Sequoia)
+-                searchAndPatch(data, PAGE_SIZE, path, kBadChipsetCheckOriginal13_3, kBadChipsetCheckPatched13_3);
++                any |= searchAndPatch(data, PAGE_SIZE, path, kBadChipsetCheckOriginal13_3, kBadChipsetCheckPatched13_3);
+             if (getKernelVersion() >= KernelVersion::Sequoia)
+-                searchAndPatch(data, PAGE_SIZE, path, kBadChipsetCheckOriginal15_4, kBadChipsetCheckPatched15_4);
++                any |= searchAndPatch(data, PAGE_SIZE, path, kBadChipsetCheckOriginal15_4, kBadChipsetCheckPatched15_4);
+             if (shouldPatchNvramCheck)
+-                searchAndPatchWithMask(data, PAGE_SIZE, path, kSkipInternalControllerNVRAMCheck13_3, sizeof(kSkipInternalControllerNVRAMCheck13_3), kSkipInternalControllerNVRAMCheckMask13_3, sizeof(kSkipInternalControllerNVRAMCheckMask13_3), kSkipInternalControllerNVRAMCheckPatched13_3, sizeof(kSkipInternalControllerNVRAMCheckPatched13_3), nullptr, 0);
++                any |= searchAndPatchWithMask(data, PAGE_SIZE, path, kSkipInternalControllerNVRAMCheck13_3, sizeof(kSkipInternalControllerNVRAMCheck13_3), kSkipInternalControllerNVRAMCheckMask13_3, sizeof(kSkipInternalControllerNVRAMCheckMask13_3), kSkipInternalControllerNVRAMCheckPatched13_3, sizeof(kSkipInternalControllerNVRAMCheckPatched13_3), nullptr, 0);
+             if (shouldPatchBoardId)
+-                searchAndPatch(data, PAGE_SIZE, path, boardIdsWithUSBBluetooth[0], kBoardIdSize, BaseDeviceInfo::get().boardIdentifier, kBoardIdSize);
++                any |= searchAndPatch(data, PAGE_SIZE, path, boardIdsWithUSBBluetooth[0], kBoardIdSize, BaseDeviceInfo::get().boardIdentifier, kBoardIdSize);
+             if (shouldPatchAddress)
+-                searchAndPatchWithMask(data, PAGE_SIZE, path, kSkipAddressCheckOriginal, kSkipAddressCheckMask, kSkipAddressCheckPatched, kSkipAddressCheckMask);
++                any |= searchAndPatchWithMask(data, PAGE_SIZE, path, kSkipAddressCheckOriginal, kSkipAddressCheckMask, kSkipAddressCheckPatched, kSkipAddressCheckMask);
+             if (shouldPatchA2DPCheck) {
+                 bool patched = false;
+                 
+@@ -333,9 +344,278 @@
+                     loggedA2DPCheckMiss = true;
+                     SYSLOG(MODULE_SHORT, "[a2dpcheck] enabled for bluetoothd, but no known FastConnect Gate pattern was seen yet");
+                 }
++                any |= patched;
++            }
++        }
++    }
++    return any;
++}
++
++#pragma mark - Patched pages and APFS-compressed chunks
++
++// The patches are written into the file's own page in the unified buffer cache, not into a
++// private copy. Since macOS 26 BlueTool and bluetoothd are APFS-compressed on the sealed system
++// volume, and APFS verifies the hash of a whole compressed chunk whenever any page of it is paged
++// in. If a patched page is still resident while a neighbouring page of the same chunk was evicted
++// (more likely with little RAM), the pagein sees a chunk that no longer matches its hash
++// ("Data hash mismatch", decmpfs error 94): the pagein fails, bluetoothd dies with SIGBUS
++// (KERN_MEMORY_ERROR) and launchd keeps relaunching it into the same failure.
++//
++// 1. Before every pagein of a patched binary, the patched pages that share a compression chunk
++//    with the requested range are evicted. APFS then decompresses the original chunk, and each
++//    evicted page goes through cs_validate_page again when it is next used and gets re-patched.
++// 2. macOS can also validate again a page that is still resident with the patches applied, which
++//    marks it tainted ("Code Signature Invalid"). The original and patched bytes of every patched
++//    page are kept; a page that comes back for validation with exactly the patched bytes is
++//    restored to its original bytes before validation and patched again afterwards.
++//
++// -btlfxnoevict and -btlfxnorevalidate disable each part, for diagnosis only.
++
++static constexpr off_t kCompressionChunkSize = 0x10000;
++static constexpr size_t kMaxTrackedPages = 32;
++
++struct TrackedPage {
++    vnode_t vp;          // vnode the page belongs to (nullptr = empty slot)
++    uint32_t vid;        // vnode generation, so a recycled vnode is never mistaken for ours
++    off_t offset;        // file offset of the page
++    uint8_t *original;   // page contents before patching
++    uint8_t *patched;    // page contents after patching
++};
++
++static TrackedPage trackedPages[kMaxTrackedPages];
++static size_t trackedCount = 0;
++static size_t trackedNextVictim = 0;
++static IOLock *trackedLock = nullptr;        // nullptr = protection disabled
++static uint8_t *trackedStorage = nullptr;
++static constexpr size_t kTrackedStorageSize = (kMaxTrackedPages * 2 + 1) * PAGE_SIZE;
++static uint8_t *scratchPage = nullptr;       // used only with trackedLock held
++
++static bool evictionEnabled = false;
++static bool revalidationEnabled = false;
++
++static uint32_t evictionCount = 0;
++static uint32_t revalidationCount = 0;
++static uint32_t revalidationFailures = 0;
++static bool evictionLogged = false;
++static bool revalidationLogged = false;
++static thread_call_t countersCall = nullptr;
++
++using t_ubc_msync = errno_t (*)(vnode_t, off_t, off_t, off_t *, int);
++using t_vnode_vid = uint32_t (*)(vnode_t);
++static t_ubc_msync fn_ubc_msync = nullptr;
++static t_vnode_vid fn_vnode_vid = nullptr;
++static mach_vm_address_t orig_vnode_pagein {};
++
++static void publishCounters(thread_call_param_t, thread_call_param_t) {
++    auto self = serviceInstance;
++    if (self == nullptr)
++        return;
++    self->setProperty("PatchedPages", static_cast<unsigned long long>(__atomic_load_n(&trackedCount, __ATOMIC_RELAXED)), 32);
++    self->setProperty("Evictions", static_cast<unsigned long long>(__atomic_load_n(&evictionCount, __ATOMIC_RELAXED)), 32);
++    self->setProperty("Revalidations", static_cast<unsigned long long>(__atomic_load_n(&revalidationCount, __ATOMIC_RELAXED)), 32);
++    self->setProperty("RevalidationFailures", static_cast<unsigned long long>(__atomic_load_n(&revalidationFailures, __ATOMIC_RELAXED)), 32);
++}
++
++static void schedulePublish() {
++    if (countersCall != nullptr)
++        thread_call_enter(countersCall);
++}
++
++static void freeTracking() {
++    if (trackedLock != nullptr) {
++        IOLockFree(trackedLock);
++        trackedLock = nullptr;
++    }
++    if (trackedStorage != nullptr) {
++        IOFree(trackedStorage, kTrackedStorageSize);
++        trackedStorage = nullptr;
++        scratchPage = nullptr;
++    }
++    if (countersCall != nullptr) {
++        thread_call_free(countersCall);
++        countersCall = nullptr;
++    }
++}
++
++// Must be called with trackedLock held. Returns true when a new slot was used.
++static bool trackPage(vnode_t vp, uint32_t vid, off_t offset, const uint8_t *original, const uint8_t *patched) {
++    size_t count = trackedCount;
++    size_t slot = count;
++    for (size_t i = 0; i < count; i++) {
++        if (trackedPages[i].vp == vp && trackedPages[i].offset == offset) {
++            slot = i;
++            break;
++        }
++    }
++    bool isNew = slot == count;
++    if (isNew) {
++        if (count < kMaxTrackedPages) {
++            __atomic_store_n(&trackedCount, count + 1, __ATOMIC_RELEASE);
++        } else {
++            slot = trackedNextVictim;
++            trackedNextVictim = (trackedNextVictim + 1) % kMaxTrackedPages;
++        }
++    }
++    trackedPages[slot].vid = vid;
++    trackedPages[slot].offset = offset;
++    memcpy(trackedPages[slot].original, original, PAGE_SIZE);
++    memcpy(trackedPages[slot].patched, patched, PAGE_SIZE);
++    __atomic_store_n(&trackedPages[slot].vp, vp, __ATOMIC_RELEASE);
++    return isNew;
++}
++
++// Runs at the start of every vnode_pagein in the system, so it must stay cheap for unrelated files:
++// only pointer comparisons without the lock until the vnode is known to be one of ours.
++static void evictPatchedNeighbours(vnode_t vp, off_t start, off_t size) {
++    size_t count = __atomic_load_n(&trackedCount, __ATOMIC_ACQUIRE);
++    bool ours = false;
++    for (size_t i = 0; i < count && !ours; i++)
++        ours = __atomic_load_n(&trackedPages[i].vp, __ATOMIC_RELAXED) == vp;
++    if (!ours)
++        return;
++
++    off_t end = start + size;
++    off_t chunkStart = start & ~(kCompressionChunkSize - 1);
++    off_t chunkEnd = (end + kCompressionChunkSize - 1) & ~(kCompressionChunkSize - 1);
++    uint32_t vid = fn_vnode_vid(vp);
++    off_t victims[kMaxTrackedPages];
++    size_t victimCount = 0;
++
++    IOLockLock(trackedLock);
++    for (size_t i = 0; i < trackedCount; i++) {
++        auto &page = trackedPages[i];
++        // Pages inside the requested range are the ones being paged in: leave them alone.
++        if (page.vp == vp && page.vid == vid && page.offset >= chunkStart && page.offset < chunkEnd &&
++            (page.offset < start || page.offset >= end))
++            victims[victimCount++] = page.offset;
++    }
++    IOLockUnlock(trackedLock);
++
++    // Never call ubc_msync with the lock held.
++    for (size_t i = 0; i < victimCount; i++) {
++        errno_t err = fn_ubc_msync(vp, victims[i], victims[i] + PAGE_SIZE, nullptr, UBC_INVALIDATE);
++        __atomic_fetch_add(&evictionCount, 1, __ATOMIC_RELAXED);
++        if (!__atomic_exchange_n(&evictionLogged, true, __ATOMIC_RELAXED))
++            SYSLOG(MODULE_SHORT, "evicted patched page 0x%llx before pagein 0x%llx+0x%llx (err %d), further evictions are only counted",
++                   static_cast<unsigned long long>(victims[i]), static_cast<unsigned long long>(start), static_cast<unsigned long long>(size), err);
++    }
++    if (victimCount != 0)
++        schedulePublish();
++}
++
++static int patched_vnode_pagein(vnode_t vp, upl_t upl, upl_offset_t upl_offset, vm_object_offset_t f_offset, upl_size_t size, int flags, int *errorp) {
++    if (__atomic_load_n(&trackedCount, __ATOMIC_RELAXED) != 0)
++        evictPatchedNeighbours(vp, static_cast<off_t>(f_offset), static_cast<off_t>(size));
++    return FunctionCast(patched_vnode_pagein, orig_vnode_pagein)(vp, upl, upl_offset, f_offset, size, flags, errorp);
++}
++
++static void patched_cs_validate_page(vnode_t vp, memory_object_t pager, memory_object_offset_t page_offset, const void *data, int *validated_p, int *tainted_p, int *nx_p) {
++    char path[PATH_MAX];
++    int pathlen = PATH_MAX;
++    static constexpr size_t dirLength = sizeof("/usr/sbin/")-1;
++    bool target = false, blueTool = false;
++    if (data != nullptr && vn_getpath(vp, path, &pathlen) == 0 && UNLIKELY(strncmp(path, "/usr/sbin/", dirLength) == 0)) {
++        blueTool = strcmp(path + dirLength, "BlueTool") == 0;
++        target = blueTool || strcmp(path + dirLength, "bluetoothd") == 0;
++    }
++    if (!target) {
++        FunctionCast(patched_cs_validate_page, orig_cs_validate)(vp, pager, page_offset, data, validated_p, tainted_p, nx_p);
++        return;
++    }
++
++    IOLock *lock = trackedLock;
++    if (lock == nullptr) {
++        // Protection unavailable: original BlueToolFixup behaviour.
++        FunctionCast(patched_cs_validate_page, orig_cs_validate)(vp, pager, page_offset, data, validated_p, tainted_p, nx_p);
++        applyPatches(blueTool, data, path);
++        return;
++    }
++
++    bool revalidated = false, failed = false, isNew = false;
++    IOLockLock(lock);
++    uint32_t vid = fn_vnode_vid(vp);
++    if (revalidationEnabled) {
++        for (size_t i = 0; i < trackedCount; i++) {
++            auto &page = trackedPages[i];
++            if (page.vp == vp && page.vid == vid && page.offset == static_cast<off_t>(page_offset) &&
++                memcmp(data, page.patched, PAGE_SIZE) == 0) {
++                memcpy(const_cast<void *>(data), page.original, PAGE_SIZE);
++                revalidated = true;
++                break;
++            }
++        }
++    }
++    memcpy(scratchPage, data, PAGE_SIZE);
++    FunctionCast(patched_cs_validate_page, orig_cs_validate)(vp, pager, page_offset, data, validated_p, tainted_p, nx_p);
++    bool patched = applyPatches(blueTool, data, path);
++    if (revalidated) {
++        __atomic_fetch_add(&revalidationCount, 1, __ATOMIC_RELAXED);
++        failed = !(validated_p != nullptr && *validated_p) || (tainted_p != nullptr && *tainted_p);
++        if (failed)
++            __atomic_fetch_add(&revalidationFailures, 1, __ATOMIC_RELAXED);
++    }
++    if (patched)
++        isNew = trackPage(vp, vid, static_cast<off_t>(page_offset), scratchPage, static_cast<const uint8_t *>(data));
++    IOLockUnlock(lock);
++
++    if (revalidated && !__atomic_exchange_n(&revalidationLogged, true, __ATOMIC_RELAXED))
++        SYSLOG(MODULE_SHORT, "page 0x%llx of %s was validated again while patched, validated with its original bytes (%s), further revalidations are only counted",
++               static_cast<unsigned long long>(page_offset), path, failed ? "FAILED" : "ok");
++    if (revalidated || isNew)
++        schedulePublish();
++}
++
++static void setupPageProtection(KernelPatcher &patcher) {
++    evictionEnabled = !checkKernelArgument("-btlfxnoevict");
++    revalidationEnabled = !checkKernelArgument("-btlfxnorevalidate");
++
++    fn_vnode_vid = reinterpret_cast<t_vnode_vid>(patcher.solveSymbol(KernelPatcher::KernelID, "_vnode_vid"));
++    if (fn_vnode_vid == nullptr) {
++        patcher.clearError();
++        SYSLOG(MODULE_SHORT, "failed to resolve vnode_vid, patched page protection disabled");
++        evictionEnabled = revalidationEnabled = false;
++    }
++    if (evictionEnabled) {
++        fn_ubc_msync = reinterpret_cast<t_ubc_msync>(patcher.solveSymbol(KernelPatcher::KernelID, "_ubc_msync"));
++        if (fn_ubc_msync == nullptr) {
++            patcher.clearError();
++            SYSLOG(MODULE_SHORT, "failed to resolve ubc_msync, patched pages will not be evicted");
++            evictionEnabled = false;
++        }
++    }
++    if (!evictionEnabled && !revalidationEnabled) {
++        SYSLOG(MODULE_SHORT, "patched page protection: eviction=0 revalidation=0");
++        return;
++    }
++
++    trackedLock = IOLockAlloc();
++    trackedStorage = static_cast<uint8_t *>(IOMalloc(kTrackedStorageSize));
++    if (trackedLock == nullptr || trackedStorage == nullptr) {
++        SYSLOG(MODULE_SHORT, "failed to allocate the patched page table, protection disabled");
++        freeTracking();
++        evictionEnabled = revalidationEnabled = false;
++        return;
++    }
++    bzero(trackedStorage, kTrackedStorageSize);
++    for (size_t i = 0; i < kMaxTrackedPages; i++) {
++        trackedPages[i].original = trackedStorage + (2 * i) * PAGE_SIZE;
++        trackedPages[i].patched = trackedStorage + (2 * i + 1) * PAGE_SIZE;
++    }
++    scratchPage = trackedStorage + 2 * kMaxTrackedPages * PAGE_SIZE;
++    countersCall = thread_call_allocate(publishCounters, nullptr);
++
++    if (evictionEnabled) {
++        KernelPatcher::RouteRequest pageinRoute("_vnode_pagein", patched_vnode_pagein, orig_vnode_pagein);
++        if (!patcher.routeMultipleLong(KernelPatcher::KernelID, &pageinRoute, 1)) {
++            patcher.clearError();
++            SYSLOG(MODULE_SHORT, "failed to route vnode_pagein, patched pages will not be evicted");
++            evictionEnabled = false;
++            if (!revalidationEnabled) {
++                freeTracking();
+             }
+         }
+     }
++    SYSLOG(MODULE_SHORT, "patched page protection: eviction=%d revalidation=%d", evictionEnabled, revalidationEnabled);
+ }
+ 
+ 
+@@ -368,6 +648,9 @@
+         shouldPatchA2DPCheck = checkKernelArgument("-btlfxa2dpcheck");
+         if (shouldPatchA2DPCheck)
+             SYSLOG(MODULE_SHORT, "[a2dpcheck] bluetoothd Read Clock workaround enabled (fast-connect A2DP bypass)");
++        // Before the cs_validate_page route: if this fails, everything keeps working as before.
++        if (getKernelVersion() >= KernelVersion::Tahoe)
++            setupPageProtection(patcher);
+         KernelPatcher::RouteRequest csRoute = KernelPatcher::RouteRequest("_cs_validate_page", patched_cs_validate_page, orig_cs_validate);
+         if (!patcher.routeMultipleLong(KernelPatcher::KernelID, &csRoute, 1))
+             SYSLOG(MODULE_SHORT, "failed to route cs validation pages");
